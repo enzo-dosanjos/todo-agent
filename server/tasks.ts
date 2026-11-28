@@ -18,7 +18,7 @@ const updateSubtaskSchema = z
   .refine((changes) => Object.keys(changes).length > 0);
 
 const updateTaskSchema = z
-  .strictObject({ ...subtaskChanges, ...attributeChanges.shape })
+  .strictObject({ ...subtaskChanges, ...attributeChanges.shape, dueDate: calendarDate.nullish() })
   .refine((changes) => Object.keys(changes).length > 0);
 
 const taskNotFound = { error: "找不到这条任务。" };
@@ -54,7 +54,7 @@ export function taskRouter(tasks: TaskStore): Router {
     if (!input.success) {
       return res
         .status(400)
-        .json({ error: "请提供有效的 title、done、priority 或 workload 字段。" });
+        .json({ error: "请提供有效的 title、done、dueDate、priority 或 workload 字段。" });
     }
 
     const updated = tasks.update(req.params.id, input.data);

@@ -16,7 +16,7 @@ const taskList = z.array(storedTask);
 type Task = z.infer<typeof storedTask>;
 type Subtask = z.infer<typeof storedSubtask>;
 type SubtaskChanges = Partial<Pick<Subtask, "title" | "done">>;
-type TaskChanges = SubtaskChanges & AttributeChanges;
+type TaskChanges = SubtaskChanges & AttributeChanges & { dueDate?: string | null };
 
 /** A valid request conflicts with the current completion state of a checklist. */
 export class ChecklistConflict extends Error {}
@@ -83,7 +83,11 @@ export function createJsonTaskStore(filename: string): TaskStore {
           }
         }
 
-        Object.assign(task, changes);
+        const { dueDate, ...otherChanges } = changes;
+        if (dueDate === null) delete task.dueDate;
+        else if (dueDate !== undefined) task.dueDate = calendarDate.parse(dueDate);
+
+        Object.assign(task, otherChanges);
         if (changes.priority === null) delete task.priority;
         if (changes.workload === null) delete task.workload;
 
