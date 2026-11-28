@@ -1,5 +1,5 @@
 @startuml
-title Xiaoming | Task agent and due dates
+title Xiaoming | Tasks and one-level checklists
 skinparam componentStyle rectangle
 skinparam shadowing false
 skinparam backgroundColor white
@@ -32,9 +32,9 @@ Startup ..> App : supplies reply and store
 Startup ..> Agent : binds shared store
 App --> Agent : reply(messages)
 App --> Rest : /api/tasks routes
-Agent --> Model : messages + tasks + local date
+Agent --> Model : messages + tasks with steps + local date
 Model --> DeepSeek : HTTPS request\nreturns decision data
-Agent --> Store : list, create, update, remove
+Agent --> Store : task and scoped checklist operations
 Rest --> Store : same operations
 Agent --> Dates : resolve deadlines
 note right of Agent
@@ -45,7 +45,12 @@ note right of Agent
 end note
 Rest ..> Dates : validate input date
 Store ..> Dates : validate saved date
-Store --> Disk : read / replace file
+note left of Store
+  Steps belong to one parent.
+  Guard parent completion and step reopening.
+  Save the updated checklist atomically.
+end note
+Store --> Disk : parents with embedded steps
 
 legend bottom
   Solid arrow = runtime interaction

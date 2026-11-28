@@ -1,6 +1,6 @@
 # Xiaoming task agent architecture
 
-A user can create, list, complete, and delete tasks in Chinese. Each turn can change at most one task. DeepSeek interprets the request, and the local server validates the decision, applies it to the saved list, and reports the outcome in Chinese. Tasks may carry a Hong Kong calendar due date. [PlantUML diagram](architecture.puml)
+A user can create, list, complete, and delete tasks in Chinese. Each turn can change at most one task. DeepSeek interprets the request, and the local server validates the decision, applies it to the saved list, and reports the outcome in Chinese. Top-level tasks may carry a Hong Kong calendar due date and a one-level checklist. [PlantUML diagram](architecture.puml)
 
 ## Modules and responsibilities
 
@@ -11,7 +11,7 @@ A user can create, list, complete, and delete tasks in Chinese. Each turn can ch
 | [HTTP entry point](../server/app.ts) | Validate incoming chat history, invoke the supplied `reply(messages)` function, and return its text as JSON. Mount the task REST router and translate request or server failures into HTTP errors for the client. |
 | [Startup wiring](../server/index.ts) | Create one JSON task store at startup. Pass it to the REST router through the existing app factory and bind that same instance to the chat handler. Both entry points then operate on the same list. |
 | [Chat agent](../server/agent.ts) | Read current tasks, build the interpretation request, validate the model’s decision with Zod, and call the corresponding store method. Own Chinese confirmations, clarification questions, and grouped list formatting. |
-| [Model client](../server/model.ts) and DeepSeek | The existing helper supplies a server-side SDK client and configured model name. The agent uses it to send the conversation and the current task IDs, titles, completion states, optional deadlines, and the turn’s Hong Kong date. DeepSeek returns one structured decision for the agent to inspect. |
+| [Model client](../server/model.ts) and DeepSeek | The existing helper supplies a server-side SDK client and configured model name. The agent uses it to send the conversation and the current task IDs, titles, completion states, optional deadlines, child IDs, child titles and statuses, and the turn’s Hong Kong date. DeepSeek returns one structured decision for the agent to inspect. |
 | [Task REST router](../server/tasks.ts) | Expose the same saved list to direct API callers. Validate request fields, delegate CRUD operations to the store, and translate results into HTTP status codes. A reviewer can use `GET /api/tasks` to verify a chat action independently. [Endpoint contract](../server/openapi.yaml) |
 | [JSON task store](../server/task-store.ts) | Own task IDs and persistence. Read `data/tasks.json`, assign a UUID and `done: false` on creation, and replace the file via a temporary file on each write. A new server process can read the previous process’s tasks. |
 | [Due dates](../server/due-date.ts) | Supply the shared calendar-date validator for the agent, REST router, and JSON store. Resolve relative dates from the Hong Kong calendar day captured at the start of a turn. |
@@ -28,9 +28,19 @@ For “今天有哪些任务到期？” (Which tasks are due today?), the decis
 
 The agent applies the requested date and status filters before building the reply. Each nonempty status section shows its own visible task count. If the query has no matches, the agent returns the existing empty-result message for that query.
 
-Pending tasks appear first, ordered by earliest deadline, with undated tasks last. Equal deadlines and undated tasks retain creation order. The formatter uses the Hong Kong date captured for this turn to mark overdue and due-today tasks. Other pending deadlines show the month and day, with the year included for deadlines outside the current year. Undated pending tasks and completed tasks display their titles alone. Completed tasks appear in creation order.
+Pending tasks appear first, ordered by earliest deadline, with undated tasks last. Equal deadlines and undated tasks retain creation order. The formatter uses the Hong Kong date captured for this turn to mark overdue and due-today tasks. Other pending deadlines show the month and day, with the year included for deadlines outside the current year. Undated pending tasks and completed tasks display their titles without a deadline label. Completed tasks appear in creation order.
 
 This ordering belongs to the chat reply. The task store and REST list retain creation order, and the browser renders the formatted reply as ordinary multiline text.
+
+## Subtasks
+
+Each parent may store a `subtasks` array of `{ id, title, done }` in creation order. An absent array is an empty checklist. The store generates child IDs and reads the latest parent before each synchronous read-modify-save. Deleting a child affects that item only. Deleting its parent removes the embedded checklist in the same file replacement.
+
+Completing a parent with pending steps returns the open step titles. Finishing the last step updates progress; the parent still requires an explicit completion request. Adding or reopening a step on a completed parent requires reopening the parent via `PATCH /api/tasks/{id}` with `done: false`. Chat and REST share these rules. REST reports a conflict as HTTP 409 and a missing parent or child as 404.
+
+Top-level counts, due-date filters and deadline ordering apply to parents. Rows with a checklist include the number completed out of the total. A checklist query returns children in creation order with their individual statuses and counts only the requested matches. Children have no deadline or checklist of their own.
+
+REST exposes the collection at `/api/tasks/{parentId}/subtasks` (GET, POST) and a member at `/api/tasks/{parentId}/subtasks/{id}` (PATCH title or done, DELETE). The existing chat endpoint returns multiline text.
 
 ## Decision contract
 
@@ -43,6 +53,8 @@ The agent asks for one JSON object per turn. The `action` field selects one of t
 | `complete` | `id` | Resolve the ID against the supplied snapshot and current store. If already done, say so. Otherwise call `update(id, { done: true })` and confirm using the returned task. |
 | `delete` | `id` | Resolve the ID the same way, call `remove(id)`, and name the deleted task only after the store reports success. |
 | `clarify` | `question` | Return a short Chinese question and perform zero writes. Use this when the target is ambiguous, required information is missing, or the user needs to choose one action. |
+
+The same four actions support a checklist scope. For `create` and `list`, supply `parentId` alongside the title or status filter and omit `dueDate`. For `complete` and `delete`, supply both `parentId` and the child's `id`. The model sees children under their parents. If a title matches steps under two parents, it asks which parent the user means before issuing a mutation. The agent checks the chosen parent and child against both the request snapshot and current state.
 
 **Where a turn can stop.** The model is responsible for recognizing ambiguity. An ID can be valid even when the model has misunderstood the user, so the two-parcel scenario below needs a live language check. The agent rejects malformed decisions before dispatch. If a referenced record disappeared or its title changed while the model was responding, ask the user to identify the task again. Provider and filesystem errors follow the existing HTTP error path. A successful mutation reply is produced only after the store operation succeeds.
 
@@ -64,3 +76,5 @@ The agent asks for one JSON object per turn. The `action` field selects one of t
 | Ask what is due today with pending, completed, undated, and adjacent-day tasks present. | Only pending tasks with today’s Hong Kong date appear. Explicit status filters can show completed tasks. |
 | Fix the clock around midnight on January 1 in Hong Kong, then reopen the saved list. | Yesterday, today, and tomorrow span the correct year boundary. Dated and legacy undated records survive restart. |
 | Request the full list and then only pending tasks due today with a fixed clock and mixed records. | Section counts match the visible rows, pending deadlines sort earliest first, ties retain creation order, and a REST read returns the original records in their stored order. |
+| Create identically named steps under two parents, clarify the target, and finish one checklist. | Clarification writes nothing. Only the selected child changes. Parent progress and due-today counts agree with REST. The parent stays pending until explicitly completed. |
+| Delete a step and restart the server with legacy and nested records. | Siblings and legacy records survive. Deleting the parent removes its whole checklist. |
