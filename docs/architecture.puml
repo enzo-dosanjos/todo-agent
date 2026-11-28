@@ -37,6 +37,12 @@ Model --> DeepSeek : HTTPS request\nreturns decision data
 Agent --> Store : list, create, update, remove
 Rest --> Store : same operations
 Agent --> Dates : resolve deadlines
+note right of Agent
+  List reply: filter by date and status,
+  count visible tasks per section,
+  sort pending tasks by deadline,
+  and label deadlines in Hong Kong time.
+end note
 Rest ..> Dates : validate input date
 Store ..> Dates : validate saved date
 Store --> Disk : read / replace file
