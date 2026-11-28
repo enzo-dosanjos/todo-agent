@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: 小明智能体任务 API
-  version: 1.2.0
+  version: 1.3.0
 servers:
   - url: http://127.0.0.1:3000
 paths:
@@ -48,7 +48,7 @@ paths:
         schema: { type: string }
     patch:
       operationId: updateTask
-      summary: 修改父任务的标题、完成状态、优先级或工作量
+      summary: 修改父任务的标题、完成状态、截止日期、优先级或工作量
       requestBody:
         required: true
         content:
@@ -60,6 +60,9 @@ paths:
               properties:
                 title: { $ref: "#/components/schemas/Title" }
                 done: { type: boolean }
+                dueDate:
+                  description: Supply an absolute date to set a deadline or null to clear it. Omitting the field preserves it.
+                  anyOf: [{ $ref: "#/components/schemas/DueDate" }, { type: "null" }]
                 priority:
                   description: Omit to preserve the current priority. Set to null to clear it.
                   anyOf: [{ $ref: "#/components/schemas/Priority" }, { type: "null" }]

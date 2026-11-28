@@ -21,9 +21,17 @@ A user can create, list, complete, and delete tasks in Chinese. Each turn can ch
 
 A saved task may include `dueDate`, a real Gregorian date written as `YYYY-MM-DD`. An omitted field represents an undated task, including records created before this milestone. Creating a task through REST accepts an optional absolute date. Renaming or completing a task preserves its deadline.
 
-In chat, DeepSeek can return `yesterday`, `today`, `tomorrow`, or an explicit date when creating or listing tasks. The agent resolves relative values against one date in `Asia/Hong_Kong` recorded before the model call. A request crossing midnight uses its original date. A vague deadline prompts a clarification before any write.
+In chat, DeepSeek can return `yesterday`, `today`, `tomorrow`, or an explicit date when creating, rescheduling, or listing tasks. The agent resolves relative values against one date in `Asia/Hong_Kong` recorded before the model call. A request crossing midnight uses its original date. A vague deadline prompts a clarification before any write.
 
 For “今天有哪些任务到期？” (Which tasks are due today?), the decision is `{"action":"list","filter":"pending","dueDate":"today"}`. Yesterday’s unqualified due-date query includes both statuses. Explicit requests for all, completed, or pending tasks select the requested status. The agent compares the resolved date for equality and then applies the status filter.
+
+### Rescheduling a parent
+
+For “把交报告推迟到明天” (Move the report deadline to tomorrow), DeepSeek returns `updateAttributes` with the existing parent ID and `dueDate: "tomorrow"`. The agent resolves the date against the Hong Kong day captured before interpretation. A first deadline, a replacement deadline and an explicit correction on a completed parent use the same update. Clearing the deadline uses `dueDate: null`. Omitting it preserves the saved date.
+
+Before writing, the agent compares the selected parent's ID, title and, for deadline edits, its deadline with the turn snapshot. If the deadline changed during interpretation, the agent reports the current deadline and asks whether to apply the proposed changes. This turn writes nothing, including any priority or workload supplied with the deadline. The confirmation question uses the resolved calendar date so a follow-up after midnight can confirm that exact date. A follow-up uses the conversation history and repeats the checks against a fresh snapshot. Unrelated concurrent edits survive because the store applies only the requested fields to the latest record.
+
+Parent REST PATCH accepts an absolute calendar date or null. The store removes a cleared property from JSON and preserves task identity, completion state and checklist progress on a deadline-only edit. The existing date filters and ordering read the saved result. Deadlines belong exclusively to parent tasks.
 
 ## List display
 
@@ -59,7 +67,7 @@ The agent asks for one JSON object per turn. The `action` field selects one of t
 | --- | --- | --- |
 | `create` | `title`, optional `dueDate`, `priority`, `workload` | Trim and validate the title using the REST API’s 1–200 character rule. Pass the title, resolved deadline and attributes to the store and confirm the saved values. |
 | `list` | `filter` equal to `all`, `pending`, or `done`, optional `dueDate`, `priority`, `workload`, `sort` | Read the latest list, apply the filter, and format the matching tasks under 待办 (pending) and 已完成 (completed). Give an explicit empty result when nothing matches. |
-| `updateAttributes` | `id` and at least one of `priority` or `workload` | Recheck the parent, apply the supplied changes together, and confirm the saved values. |
+| `updateAttributes` | `id` and at least one of `dueDate`, `priority`, or `workload` | Recheck the parent, apply the supplied changes together, and confirm the saved values. |
 | `complete` | `id` | Resolve the ID against the supplied snapshot and current store. If already done, say so. Otherwise call `update(id, { done: true })` and confirm using the returned task. |
 | `delete` | `id` | Resolve the ID the same way, call `remove(id)`, and name the deleted task only after the store reports success. |
 | `clarify` | `question` | Return a short Chinese question and perform zero writes. Use this when the target is ambiguous, required information is missing, or the user needs to choose one action. |
@@ -90,3 +98,5 @@ The same four actions support a checklist scope. For `create` and `list`, supply
 | Delete a step and restart the server with legacy and nested records. | Siblings and legacy records survive. Deleting the parent removes its whole checklist. |
 | Create, update and clear parent attributes through chat and REST, then reopen the store. | Supplied changes persist together, omitted fields survive, and invalid, ambiguous or child-scoped updates leave all records intact. |
 | Filter by date, status and both attributes, then sort by each attribute in both directions. | Counts match visible rows, ties follow section order, missing values come last, and the default list still uses deadline order. |
+| Move a pending deadline from today to tomorrow, correct a completed parent, and clear an existing deadline. | Date queries and list ordering reflect the saved change. Other fields survive restart. |
+| Change a deadline through REST during a chat update. | The first turn asks for confirmation and saves none of the proposed edits. Confirming the named date applies the update on a fresh turn. |

@@ -40,8 +40,10 @@ Rest --> Store : same operations
 Agent ..> Attributes : validate decisions and read labels
 Rest ..> Attributes : validate parent writes
 Store ..> Attributes : parent attribute types
-Agent --> Dates : resolve deadlines
+Agent --> Dates : resolve deadlines at turn start
 note right of Agent
+  Recheck the parent and its deadline before rescheduling.
+  On conflict, ask about the current and proposed dates.
   List reply: filter by date, status and attributes,
   count visible tasks per section,
   use deadline order by default or sort
@@ -51,7 +53,7 @@ end note
 Rest ..> Dates : validate input date
 Store ..> Dates : validate saved date
 note left of Store
-  Set or clear parent attributes in one write.
+  Set or clear parent deadlines and attributes in one write.
   Steps belong to one parent.
   Guard parent completion and step reopening.
   Save the updated checklist atomically.

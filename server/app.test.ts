@@ -661,11 +661,16 @@ test("Invalid, stale and child-scoped attribute requests preserve task records",
   const parent = { id: "p", title: "准备面试", done: false, priority: 1, subtasks: [step] };
   await writeFile(filename, JSON.stringify([parent]));
   const item = "/api/tasks/p";
-  for (const invalid of [{ priority: "urgent" }, { workload: 3 }]) {
+  for (const invalid of [
+    { priority: "urgent" },
+    { workload: 3 },
+    { dueDate: "2026-02-30" },
+    { dueDate: "today" },
+  ]) {
     assert.equal((await request("POST", "/api/tasks", { title: "任务", ...invalid })).status, 400);
     assert.equal((await request("PATCH", item, { title: "其他", ...invalid })).status, 400);
   }
-  for (const attributes of [{ workload: "small" }, { priority: "high" }]) {
+  for (const attributes of [{ workload: "small" }, { priority: "high" }, { dueDate: null }]) {
     assert.equal(
       (await request("POST", item + "/subtasks", { title: "步骤", ...attributes })).status,
       400,
@@ -676,6 +681,8 @@ test("Invalid, stale and child-scoped attribute requests preserve task records",
   for (decision of [
     { action: "updateAttributes", id: parent.id },
     { action: "updateAttributes", id: parent.id, priority: "urgent" },
+    { action: "updateAttributes", id: parent.id, priority: "low", dueDate: "2027-02-29" },
+    { action: "updateAttributes", parentId: parent.id, id: step.id, dueDate: null },
     { action: "updateAttributes", id: step.id, workload: "large" },
     { action: "updateAttributes", parentId: parent.id, id: step.id, priority: "low" },
     { action: "create", parentId: parent.id, title: "步骤", workload: "small" },
@@ -748,4 +755,122 @@ test("Parent lists combine filters and sort each visible section in either direc
   assert.equal(await list(filters), "待办（1 项）\n· C · 优先级：高 · 工作量：小 — 今天到期");
   assert.equal(await list({ ...filters, priority: "medium" }), "没有符合筛选条件的任务。");
   assert.deepEqual((await request("GET", "/api/tasks")).body, records);
+});
+
+test("Rescheduling moves only the parent deadline between visible date lists", async (t) => {
+  let decision: unknown;
+  const { request, filename } = await startTestApp(
+    t,
+    async () => JSON.stringify(decision),
+    new Date("2026-11-28T04:00:00Z"),
+  );
+  const store = createJsonTaskStore(filename);
+  const report = store.create("交报告", "2026-11-28", { priority: "low", workload: "large" });
+  const step = store.createSubtask(report.id, "查资料");
+  const other = store.create("取快递", "2026-11-30");
+  const target = { action: "updateAttributes", id: report.id };
+
+  /** Send a scripted decision through chat and return its public reply. */
+  async function turn(content: string, nextDecision: unknown): Promise<string> {
+    decision = nextDecision;
+    const result = await request("POST", "/api/chat", { messages: [{ role: "user", content }] });
+    assert.equal(result.status, 200);
+
+    return result.body.reply;
+  }
+
+  const list = { action: "list", filter: "pending" };
+  assert.match(await turn("把交报告推迟到明天", { ...target, dueDate: "tomorrow" }), /2026-11-29/);
+  assert.equal(
+    await turn("今天有哪些任务到期？", { ...list, dueDate: "today" }),
+    "今天没有待办任务到期。",
+  );
+  assert.match(
+    await turn("明天有哪些待办到期？", { ...list, dueDate: "tomorrow" }),
+    /^待办（1 项）\n· 交报告/,
+  );
+  assert.deepEqual(createJsonTaskStore(filename).list(), [
+    { ...report, dueDate: "2026-11-29", subtasks: [step] },
+    other,
+  ]);
+
+  assert.match(await turn("清除报告的截止日期", { ...target, dueDate: null }), /已清除截止日期/);
+  assert.match(await turn("查看待办", list), /· 取快递[^\n]*\n· 交报告/);
+  const undated = store.list()[0];
+  assert.equal(Object.hasOwn(undated, "dueDate"), false);
+  assert.match(await turn("把报告定在今天", { ...target, dueDate: "today" }), /2026-11-28/);
+  assert.deepEqual(store.list(), [{ ...undated, dueDate: "2026-11-28" }, other]);
+
+  const otherPath = "/api/tasks/" + other.id;
+  await request("PATCH", otherPath, { done: true });
+  assert.match(
+    await turn("把已完成的快递日期纠正为昨天", {
+      action: "updateAttributes",
+      id: other.id,
+      dueDate: "yesterday",
+    }),
+    /2026-11-27/,
+  );
+  assert.deepEqual(store.list()[1], { ...other, done: true, dueDate: "2026-11-27" });
+  const cleared = await request("PATCH", otherPath, { dueDate: null });
+  assert.deepEqual(cleared.body, { id: other.id, title: other.title, done: true });
+  assert.deepEqual(createJsonTaskStore(filename).list()[1], cleared.body);
+});
+
+test("A concurrent deadline change pauses the entire edit until the proposed date is confirmed", async (t) => {
+  const clock = new Date("2026-12-31T15:59:59Z");
+  let decision: unknown;
+  let duringInterpretation: (() => Promise<void>) | undefined;
+  const { request, filename } = await startTestApp(
+    t,
+    async () => {
+      await duringInterpretation?.();
+      return JSON.stringify(decision);
+    },
+    clock,
+  );
+  const store = createJsonTaskStore(filename);
+  const parent = store.create("交报告", "2026-12-31");
+  const path = "/api/tasks/" + parent.id;
+  const messages: ChatMessage[] = [{ role: "user", content: "把报告推迟到明天并设为高优先级" }];
+  const target = { action: "updateAttributes", id: parent.id, priority: "high" };
+  decision = { ...target, dueDate: "tomorrow" };
+
+  // The requested "tomorrow" belongs to the original turn even if the model finishes after midnight.
+  duringInterpretation = async () => {
+    clock.setTime(Date.parse("2026-12-31T16:00:01Z"));
+    assert.equal((await request("PATCH", path, { dueDate: null })).status, 200);
+  };
+  const {
+    body: { reply: question },
+  } = await request("POST", "/api/chat", { messages });
+  assert.match(question, /未设置.*确认.*2027-01-01.*优先级：高/);
+  assert.deepEqual(store.list(), [{ id: parent.id, title: parent.title, done: false }]);
+
+  messages.push({ role: "assistant", content: question }, { role: "user", content: "确认" });
+  decision = { ...target, dueDate: "2027-01-01" };
+  // Checklist changes during this second turn should survive the confirmed reschedule.
+  duringInterpretation = async () => {
+    assert.equal((await request("POST", path + "/subtasks", { title: "校对" })).status, 201);
+  };
+  assert.match(
+    (await request("POST", "/api/chat", { messages })).body.reply,
+    /截止日期：2027-01-01/,
+  );
+  const [step] = (await request("GET", path + "/subtasks")).body;
+  assert.equal(step.title, "校对");
+  assert.deepEqual(store.list(), [
+    { ...parent, dueDate: "2027-01-01", priority: "high", subtasks: [step] },
+  ]);
+
+  // Clearing is also a deadline edit: report the latest date if another writer just set it.
+  duringInterpretation = async () => {
+    assert.equal((await request("PATCH", path, { dueDate: "2027-01-02" })).status, 200);
+  };
+  decision = { action: "updateAttributes", id: parent.id, dueDate: null };
+  const clear = await request("POST", "/api/chat", {
+    messages: [{ role: "user", content: "取消截止日期" }],
+  });
+  assert.match(clear.body.reply, /2027-01-02.*确认清除截止日期/);
+  assert.equal(store.list()[0].dueDate, "2027-01-02");
 });
