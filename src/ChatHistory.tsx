@@ -1,7 +1,12 @@
+/** Show actionable task examples before the first turn and the conversation afterward. */
 import { useEffect, useRef } from "react";
 import type { ChatMessage } from "../shared/chat.ts";
 
-const examplePrompts = ["提醒我买牛奶", "看看我的待办"];
+const examplePrompts = [
+  "记一下：今天交报告，优先级高",
+  "今天有哪些任务到期？",
+  "按工作量从小到大列出待办",
+];
 
 interface ChatHistoryProps {
   messages: ChatMessage[];
@@ -9,6 +14,7 @@ interface ChatHistoryProps {
   onSelectPrompt: (prompt: string) => void;
 }
 
+/** Send a selected example through the same handler as a typed message. */
 export function ChatHistory({ messages, pending, onSelectPrompt }: ChatHistoryProps) {
   const viewport = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -21,7 +27,7 @@ export function ChatHistory({ messages, pending, onSelectPrompt }: ChatHistoryPr
         <section className="welcome">
           <img src="/logo.png" alt="" />
           <h1>小明智能体</h1>
-          <p>今天有什么待办？</p>
+          <p>点选一句直接发送，或在下方输入你的待办。</p>
           <div className="examples">
             {examplePrompts.map((prompt) => (
               <button key={prompt} onClick={() => onSelectPrompt(prompt)}>
