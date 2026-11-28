@@ -2,13 +2,23 @@
 import { Router } from "express";
 import { z } from "zod";
 import { calendarDate } from "./due-date.ts";
+import { attributeChanges, taskAttributes } from "./task-attributes.ts";
 import type { TaskStore } from "./task-store.ts";
 
 const title = z.string().trim().min(1).max(200);
 const createSubtaskSchema = z.strictObject({ title });
-const createTaskSchema = z.strictObject({ title, dueDate: calendarDate.optional() });
+const createTaskSchema = z.strictObject({
+  title,
+  dueDate: calendarDate.optional(),
+  ...taskAttributes.shape,
+});
+const subtaskChanges = { title: title.optional(), done: z.boolean().optional() };
+const updateSubtaskSchema = z
+  .strictObject(subtaskChanges)
+  .refine((changes) => Object.keys(changes).length > 0);
+
 const updateTaskSchema = z
-  .strictObject({ title: title.optional(), done: z.boolean().optional() })
+  .strictObject({ ...subtaskChanges, ...attributeChanges.shape })
   .refine((changes) => Object.keys(changes).length > 0);
 
 const taskNotFound = { error: "找不到这条任务。" };
@@ -28,15 +38,23 @@ export function taskRouter(tasks: TaskStore): Router {
       if (input.error.issues.some((issue) => issue.path[0] === "dueDate")) {
         return res.status(400).json({ error: "截止日期必须是有效的 YYYY-MM-DD 日期。" });
       }
+      if (
+        input.error.issues.some((issue) => ["priority", "workload"].includes(String(issue.path[0])))
+      ) {
+        return res.status(400).json({ error: "请提供有效的优先级或工作量。" });
+      }
       return res.status(400).json({ error: "请提供 1 至 200 个字符的任务标题。" });
     }
-    res.status(201).json(tasks.create(input.data.title, input.data.dueDate));
+    const { title, dueDate, ...attributes } = input.data;
+    res.status(201).json(tasks.create(title, dueDate, attributes));
   });
 
   router.patch("/:id", (req, res) => {
     const input = updateTaskSchema.safeParse(req.body);
     if (!input.success) {
-      return res.status(400).json({ error: "请提供有效的 title 或 done 字段。" });
+      return res
+        .status(400)
+        .json({ error: "请提供有效的 title、done、priority 或 workload 字段。" });
     }
 
     const updated = tasks.update(req.params.id, input.data);
@@ -68,7 +86,7 @@ export function taskRouter(tasks: TaskStore): Router {
   });
 
   router.patch("/:parentId/subtasks/:id", (req, res) => {
-    const input = updateTaskSchema.safeParse(req.body);
+    const input = updateSubtaskSchema.safeParse(req.body);
     if (!input.success) return res.status(400).json({ error: "请提供有效的 title 或 done 字段。" });
 
     const step = tasks.updateSubtask(req.params.parentId, req.params.id, input.data);

@@ -1,5 +1,5 @@
 @startuml
-title Xiaoming | Tasks and one-level checklists
+title Xiaoming | Tasks, parent attributes and checklists
 skinparam componentStyle rectangle
 skinparam shadowing false
 skinparam backgroundColor white
@@ -16,6 +16,7 @@ package "Local Node.js server" {
   component "Task REST router\ntasks.ts" as Rest
   component "Chat agent\nagent.ts" as Agent
   component "Hong Kong calendar dates\ndue-date.ts" as Dates
+  component "Parent attributes\ntask-attributes.ts" as Attributes
   component "Model client\nmodel.ts" as Model
   component "JSON task store\ntask-store.ts" as Store
 }
@@ -32,20 +33,25 @@ Startup ..> App : supplies reply and store
 Startup ..> Agent : binds shared store
 App --> Agent : reply(messages)
 App --> Rest : /api/tasks routes
-Agent --> Model : messages + tasks with steps + local date
+Agent --> Model : messages + tasks with attributes and steps + local date
 Model --> DeepSeek : HTTPS request\nreturns decision data
 Agent --> Store : task and scoped checklist operations
 Rest --> Store : same operations
+Agent ..> Attributes : validate decisions and read labels
+Rest ..> Attributes : validate parent writes
+Store ..> Attributes : parent attribute types
 Agent --> Dates : resolve deadlines
 note right of Agent
-  List reply: filter by date and status,
+  List reply: filter by date, status and attributes,
   count visible tasks per section,
-  sort pending tasks by deadline,
+  use deadline order by default or sort
+  a section by priority or workload,
   and label deadlines in Hong Kong time.
 end note
 Rest ..> Dates : validate input date
 Store ..> Dates : validate saved date
 note left of Store
+  Set or clear parent attributes in one write.
   Steps belong to one parent.
   Guard parent completion and step reopening.
   Save the updated checklist atomically.
