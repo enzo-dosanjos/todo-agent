@@ -3,6 +3,14 @@ import { z } from "zod";
 import type { ChatMessage } from "../shared/chat.ts";
 import { chatDueDate, hongKongDate, resolveDueDate } from "./due-date.ts";
 import { getModelClient, model } from "./model.ts";
+import {
+  attributeChanges,
+  priority,
+  readAttributes,
+  taskAttributes,
+  workload,
+  type TaskAttributes,
+} from "./task-attributes.ts";
 import { ChecklistConflict, type TaskStore } from "./task-store.ts";
 
 export type { ChatMessage } from "../shared/chat.ts";
@@ -13,17 +21,32 @@ type InterpretTurn = (messages: ChatMessage[], tasks: TaskList, today: string) =
 const listFilter = z.enum(["all", "pending", "done"]);
 const taskId = z.string().min(1);
 const title = z.string().trim().min(1).max(200);
+const sortOrder = z.strictObject({
+  by: z.enum(["priority", "workload"]),
+  direction: z.enum(["asc", "desc"]),
+});
+const parentList = z.strictObject({
+  action: z.literal("list"),
+  filter: listFilter,
+  dueDate: chatDueDate.optional(),
+  ...taskAttributes.shape,
+  sort: sortOrder.optional(),
+});
 const taskDecision = z.discriminatedUnion("action", [
   z.strictObject({
     action: z.literal("create"),
     title,
     dueDate: chatDueDate.optional(),
+    ...taskAttributes.shape,
   }),
-  z.strictObject({
-    action: z.literal("list"),
-    filter: listFilter,
-    dueDate: chatDueDate.optional(),
-  }),
+  parentList,
+  z
+    .strictObject({
+      action: z.literal("updateAttributes"),
+      id: taskId,
+      ...attributeChanges.shape,
+    })
+    .refine((decision) => decision.priority !== undefined || decision.workload !== undefined),
   z.strictObject({ action: z.literal("complete"), id: taskId }),
   z.strictObject({ action: z.literal("delete"), id: taskId }),
   z.strictObject({ action: z.literal("clarify"), question: z.string().trim().min(1) }),
@@ -47,11 +70,24 @@ create 和 list 可以带 dueDate。昨天、今天、明天分别用 yesterday�
 {"action":"complete","id":"清单中的原始ID"}：用户表示事情已经做好，即使用词或语序与任务标题不同。
 {"action":"delete","id":"清单中的原始ID"}：用户明确要求删除。
 {"action":"clarify","question":"简短的中文问题"}：目标缺失、有多个合理匹配、请求多个操作或意图不明。
+父任务的 create 和 list 可带 priority (low/medium/high) 和 workload (small/medium/large)。从用户明确的要求提取，标题中不要重复属性；不要猜测未指定的属性。
+{"action":"updateAttributes","id":"父任务ID","priority":"high","workload":"small"}：修改同一父任务的一个或两个属性。只包含要求修改的字段，明确清除时用 null。目标或属性不明确则 clarify。
+list 中 priority 和 workload 表示筛选，可以与状态和日期同时使用。用户要求排序时才加 sort，例如 {"by":"workload","direction":"asc"}。by 为 priority 或 workload，direction 为 asc 或 desc。升序是低到高或小到大，降序相反。只说按优先级排默认高到低，只说按工作量排默认小到大。排序本身不代表筛选。
+子任务不接受优先级、工作量或排序。用户要求给步骤设置这些属性时，请说明属性仅适用于父任务并询问是否修改父任务。
 管理子任务时沿用 create/list/complete/delete 并添加 parentId（实际父任务 ID）。create 需要 title，list 需要 filter，complete/delete 的 id 必须来自该父任务的 subtasks。子任务只有一层，没有独立截止日期。
 查看某个任务的步骤时使用该任务的 parentId。添加步骤时必须能确定父任务；提到完成或删除时，区分父任务和步骤。多个父任务有同名步骤且用户未指定是哪一个时，用 clarify 列出候选父任务；不要按数组顺序猜。用户随后指定父任务时延续原操作。
 完成最后一个步骤只完成该步骤。只有用户明确要完成父任务时才返回针对父任务的 complete。删除父任务会删除其全部步骤，仅在用户明确要求时使用。
 无法唯一确定时请列出相关任务供用户选择，不要猜测。结合上轮问题理解“家里那个”等回答。
 仅使用清单中真实的 ID。不要添加字段、输出清单或宣称操作成功。`;
+
+/** Select model and list fields, treating unrecognized legacy attributes as unassigned. */
+function describeTask(task: TaskList[number]) {
+  const { id, title, done, dueDate, subtasks } = task;
+
+  return { id, title, done, dueDate, subtasks, ...readAttributes(task) };
+}
+
+type ListedTask = ReturnType<typeof describeTask>;
 
 /** Ask DeepSeek for one JSON decision. Provider errors propagate to the HTTP handler. */
 async function interpretTurn(
@@ -59,18 +95,14 @@ async function interpretTurn(
   tasks: TaskList,
   today: string,
 ): Promise<string> {
-  const taskContext = tasks.map(({ id, title, done, dueDate, subtasks }) => ({
-    id,
-    title,
-    done,
-    dueDate,
-    subtasks,
-  }));
   const completion = await getModelClient().chat.completions.create({
     model,
     messages: [
       { role: "system", content: instructions },
-      { role: "user", content: JSON.stringify({ messages, tasks: taskContext, today }) },
+      {
+        role: "user",
+        content: JSON.stringify({ messages, tasks: tasks.map(describeTask), today }),
+      },
     ],
     response_format: { type: "json_object" },
   });
@@ -100,13 +132,49 @@ function compareDeadlines(left: TaskList[number], right: TaskList[number]): numb
   return left.dueDate < right.dueDate ? -1 : 1;
 }
 
+/** Compare assigned attributes first in either direction, falling back to the section's usual order. */
+function compareTasks(
+  left: ListedTask,
+  right: ListedTask,
+  sort?: z.infer<typeof sortOrder>,
+): number {
+  if (sort && left[sort.by] !== right[sort.by]) {
+    const leftValue = left[sort.by];
+    const rightValue = right[sort.by];
+    if (!leftValue) return 1;
+    if (!rightValue) return -1;
+
+    const levels: readonly string[] = sort.by === "priority" ? priority.options : workload.options;
+    const difference = levels.indexOf(leftValue) - levels.indexOf(rightValue);
+
+    return sort.direction === "asc" ? difference : -difference;
+  }
+
+  return left.done ? 0 : compareDeadlines(left, right);
+}
+
+/** Format only the labels that have an assigned value. */
+function attributeLabels(attributes: TaskAttributes): string[] {
+  const labels: string[] = [];
+  if (attributes.priority) {
+    const level = { low: "低", medium: "中", high: "高" }[attributes.priority];
+    labels.push(`优先级：${level}`);
+  }
+  if (attributes.workload) {
+    const size = { small: "小", medium: "中", large: "大" }[attributes.workload];
+    labels.push(`工作量：${size}`);
+  }
+
+  return labels;
+}
+
 /** Label a pending deadline relative to the Hong Kong day captured for this turn. */
-function formatListRow(task: TaskList[number], today: string): string {
+function formatListRow(task: ListedTask, today: string): string {
   const steps = task.subtasks ?? [];
   const progress = steps.length
     ? `（${steps.filter((step) => step.done).length}/${steps.length} 项已完成）`
     : "";
-  const row = `· ${task.title}${progress}`;
+  const row = [`· ${task.title}${progress}`, ...attributeLabels(task)].join(" · ");
 
   if (task.done || !task.dueDate) return row;
   if (task.dueDate === today) return `${row} — 今天到期`;
@@ -120,13 +188,18 @@ function formatListRow(task: TaskList[number], today: string): string {
   return `${row} — ${date}到期`;
 }
 
-/** Count visible tasks per section and order pending rows by deadline for display. */
-function formatList(
-  tasks: TaskList,
-  filter: z.infer<typeof listFilter>,
-  today: string,
-  dateLabel?: string,
-): string {
+/** Filter the latest parent records and count and sort the visible rows in each status section. */
+function formatList(tasks: TaskList, decision: z.infer<typeof parentList>, today: string): string {
+  const { filter, sort } = decision;
+  const dueDate = decision.dueDate && resolveDueDate(decision.dueDate, today);
+  const matches = tasks
+    .map(describeTask)
+    .filter(
+      (task) =>
+        (!dueDate || task.dueDate === dueDate) &&
+        (!decision.priority || task.priority === decision.priority) &&
+        (!decision.workload || task.workload === decision.workload),
+    );
   const groups: string[] = [];
 
   for (const done of [false, true]) {
@@ -134,10 +207,10 @@ function formatList(
 
     if (filter !== "all" && filter !== status) continue;
 
-    const visibleTasks = tasks.filter((task) => task.done === done);
+    const visibleTasks = matches.filter((task) => task.done === done);
 
     if (visibleTasks.length === 0) continue;
-    if (!done) visibleTasks.sort(compareDeadlines);
+    if (!done || sort) visibleTasks.sort((left, right) => compareTasks(left, right, sort));
 
     const heading = `${done ? "已完成" : "待办"}（${visibleTasks.length} 项）`;
     const rows = visibleTasks.map((task) => formatListRow(task, today));
@@ -145,7 +218,9 @@ function formatList(
   }
 
   if (groups.length > 0) return groups.join("\n\n");
-  if (dateLabel) {
+  if (decision.priority || decision.workload) return "没有符合筛选条件的任务。";
+  if (dueDate) {
+    const dateLabel = dueDate === today ? "今天" : dueDate;
     const status = { pending: "待办", done: "已完成的", all: "" }[filter];
 
     return `${dateLabel}没有${status}任务到期。`;
@@ -248,28 +323,35 @@ function replyToTask(
   today: string,
 ): string {
   if (decision.action === "clarify") return decision.question;
-  if (decision.action === "list") {
-    const latestTasks = tasks.list();
-    if (!decision.dueDate) return formatList(latestTasks, decision.filter, today);
-
-    const dueDate = resolveDueDate(decision.dueDate, today);
-    const matchingTasks = latestTasks.filter((task) => task.dueDate === dueDate);
-
-    return formatList(matchingTasks, decision.filter, today, dueDate === today ? "今天" : dueDate);
-  }
+  if (decision.action === "list") return formatList(tasks.list(), decision, today);
 
   if (decision.action === "create") {
     const dueDate = decision.dueDate && resolveDueDate(decision.dueDate, today);
-    const createdTask = tasks.create(decision.title, dueDate);
+    const createdTask = tasks.create(decision.title, dueDate, readAttributes(decision));
+    const details = [
+      `已添加「${createdTask.title}」`,
+      ...attributeLabels(readAttributes(createdTask)),
+    ];
+    if (createdTask.dueDate) details.push(`${createdTask.dueDate} 到期`);
 
-    if (createdTask.dueDate) return `已添加「${createdTask.title}」，${createdTask.dueDate} 到期。`;
-
-    return `已添加「${createdTask.title}」。`;
+    return `${details.join("，")}。`;
   }
 
   // A REST request may have renamed or removed the task while DeepSeek was responding.
   const currentTask = matchTarget(decision.id, snapshot, tasks.list())?.latest;
   if (!currentTask) return missingTarget;
+
+  if (decision.action === "updateAttributes") {
+    const { id, action: _action, ...changes } = decision;
+    const updated = tasks.update(id, changes);
+    if (!updated) return missingTarget;
+
+    const details = attributeLabels(readAttributes(updated));
+    if (changes.priority === null) details.push("已清除优先级");
+    if (changes.workload === null) details.push("已清除工作量");
+
+    return `已更新「${updated.title}」：${details.join("，")}。`;
+  }
 
   if (decision.action === "delete") {
     if (!tasks.remove(currentTask.id)) return missingTarget;

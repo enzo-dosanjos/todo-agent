@@ -589,3 +589,163 @@ test("A stale or cross-parent child decision cannot modify a different checklist
   assert.match((await request("POST", "/api/chat", chat)).body.reply, /确认/);
   assert.deepEqual(store.list()[0].subtasks, [{ ...step, title: "查地址" }]);
 });
+
+test("Parent attributes survive reopening and only explicitly selected fields change", async (t) => {
+  let decision: unknown;
+  const { request, filename } = await startTestApp(t, async () => JSON.stringify(decision));
+  const collection = "/api/tasks";
+
+  /** Run a specific model decision through the HTTP chat handler. */
+  async function turn(content: string, nextDecision: unknown): Promise<string> {
+    decision = nextDecision;
+    const response = await request("POST", "/api/chat", { messages: [{ role: "user", content }] });
+    assert.equal(response.status, 200);
+
+    return response.body.reply;
+  }
+
+  const title = "准备面试";
+  const attributes = { priority: "high", workload: "small" };
+  assert.equal(
+    await turn("记录准备面试，高优先级，工作量小", { action: "create", title, ...attributes }),
+    "已添加「准备面试」，优先级：高，工作量：小。",
+  );
+  const [first] = (await request("GET", collection)).body;
+  assert.deepEqual(first, { id: first.id, title, done: false, ...attributes });
+  const other = (await request("POST", collection, { title: "准备会议", ...attributes })).body;
+  const initial = [first, other];
+  const question = "你指的是面试还是会议？";
+  assert.equal(await turn("修改准备任务的优先级", { action: "clarify", question }), question);
+  assert.deepEqual((await request("GET", collection)).body, initial);
+
+  const target = { action: "updateAttributes", id: first.id };
+  assert.match(
+    await turn("面试的，优先级改成低，工作量改成大", {
+      ...target,
+      priority: "low",
+      workload: "large",
+    }),
+    /优先级：低.*工作量：大/,
+  );
+  const updated = { ...first, priority: "low", workload: "large" };
+  assert.deepEqual(createJsonTaskStore(filename).list(), [updated, other]);
+
+  await turn("清除面试的工作量", { ...target, workload: null });
+  const item = collection + "/" + first.id;
+  assert.deepEqual((await request("GET", collection)).body[0], {
+    id: first.id,
+    title,
+    done: false,
+    priority: "low",
+  });
+  assert.deepEqual((await request("PATCH", item, { priority: null, workload: "medium" })).body, {
+    id: first.id,
+    title,
+    done: false,
+    workload: "medium",
+  });
+  assert.deepEqual(createJsonTaskStore(filename).list(), [
+    { id: first.id, title, done: false, workload: "medium" },
+    other,
+  ]);
+});
+
+test("Invalid, stale and child-scoped attribute requests preserve task records", async (t) => {
+  let decision: unknown;
+  let renameDuringTurn = false;
+  const { request, filename } = await startTestApp(t, async () => {
+    if (renameDuringTurn) createJsonTaskStore(filename).update("p", { title: "新标题" });
+    return JSON.stringify(decision);
+  });
+  const step = { id: "s", title: "写提纲", done: false };
+  const parent = { id: "p", title: "准备面试", done: false, priority: 1, subtasks: [step] };
+  await writeFile(filename, JSON.stringify([parent]));
+  const item = "/api/tasks/p";
+  for (const invalid of [{ priority: "urgent" }, { workload: 3 }]) {
+    assert.equal((await request("POST", "/api/tasks", { title: "任务", ...invalid })).status, 400);
+    assert.equal((await request("PATCH", item, { title: "其他", ...invalid })).status, 400);
+  }
+  for (const attributes of [{ workload: "small" }, { priority: "high" }]) {
+    assert.equal(
+      (await request("POST", item + "/subtasks", { title: "步骤", ...attributes })).status,
+      400,
+    );
+    assert.equal((await request("PATCH", item + "/subtasks/s", attributes)).status, 400);
+  }
+  const chat = { messages: [{ role: "user", content: "设置优先级" }] };
+  for (decision of [
+    { action: "updateAttributes", id: parent.id },
+    { action: "updateAttributes", id: parent.id, priority: "urgent" },
+    { action: "updateAttributes", id: step.id, workload: "large" },
+    { action: "updateAttributes", parentId: parent.id, id: step.id, priority: "low" },
+    { action: "create", parentId: parent.id, title: "步骤", workload: "small" },
+    { action: "list", filter: "all", sort: { by: "priority", direction: "sideways" } },
+  ]) {
+    assert.match((await request("POST", "/api/chat", chat)).body.reply, /理解|确认/);
+  }
+  assert.deepEqual((await request("GET", "/api/tasks")).body, [parent]);
+  decision = { action: "updateAttributes", id: parent.id, priority: "high" };
+  renameDuringTurn = true;
+  assert.match((await request("POST", "/api/chat", chat)).body.reply, /确认/);
+  assert.deepEqual((await request("GET", "/api/tasks")).body, [{ ...parent, title: "新标题" }]);
+});
+
+test("Parent lists combine filters and sort each visible section in either direction", async (t) => {
+  let decision: unknown;
+  const { request, filename } = await startTestApp(
+    t,
+    async () => JSON.stringify(decision),
+    new Date("2026-11-28T04:00:00Z"),
+  );
+  const today = "2026-11-28";
+  // A and C tie on both attributes but C is due first. Legacy E is unassigned in chat.
+  const records = [
+    {
+      id: "a",
+      title: "A",
+      done: false,
+      priority: "high",
+      workload: "small",
+      dueDate: "2026-11-29",
+    },
+    { id: "b", title: "B", done: false, priority: "low", workload: "large", dueDate: "2026-11-27" },
+    { id: "c", title: "C", done: false, priority: "high", workload: "small", dueDate: today },
+    { id: "d", title: "D", done: false, priority: "medium", workload: "medium", dueDate: today },
+    { id: "e", title: "E", done: false, priority: 1 },
+    { id: "f", title: "F", done: true },
+    { id: "g", title: "G", done: true, priority: "high", workload: "small", dueDate: today },
+    { id: "h", title: "H", done: true, priority: "low", workload: "large" },
+    { id: "i", title: "I", done: false, priority: "high", workload: "large", dueDate: today },
+  ];
+  await writeFile(filename, JSON.stringify(records));
+
+  /** Read headings and rows from the public reply for a scripted parent list decision. */
+  async function list(options: Record<string, unknown>): Promise<string> {
+    decision = { action: "list", filter: "all", ...options };
+    const response = await request("POST", "/api/chat", {
+      messages: [{ role: "user", content: "列出任务" }],
+    });
+    assert.equal(response.status, 200);
+
+    return response.body.reply;
+  }
+
+  for (const [options, expected] of [
+    [{}, "BCDIAEFGH"],
+    [{ sort: { by: "priority", direction: "asc" } }, "BDCIAEHGF"],
+    [{ sort: { by: "priority", direction: "desc" } }, "CIADBEGHF"],
+    [{ sort: { by: "workload", direction: "asc" } }, "CADBIEGHF"],
+    [{ sort: { by: "workload", direction: "desc" } }, "BIDCAEHGF"],
+  ] as const) {
+    const answer = await list(options);
+    const titles = Array.from(answer.matchAll(/^· ([A-I])/gm), (match) => match[1]).join("");
+    assert.equal(titles, expected);
+    assert.match(answer, /^待办（6 项）/);
+    assert.match(answer, /已完成（3 项）/);
+    assert.match(answer, /^· E$/m);
+  }
+  const filters = { priority: "high", workload: "small", dueDate: "today", filter: "pending" };
+  assert.equal(await list(filters), "待办（1 项）\n· C · 优先级：高 · 工作量：小 — 今天到期");
+  assert.equal(await list({ ...filters, priority: "medium" }), "没有符合筛选条件的任务。");
+  assert.deepEqual((await request("GET", "/api/tasks")).body, records);
+});

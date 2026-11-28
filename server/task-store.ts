@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { dirname } from "node:path";
 import { z } from "zod";
 import { calendarDate } from "./due-date.ts";
+import type { AttributeChanges, TaskAttributes } from "./task-attributes.ts";
 
 const storedSubtask = z.strictObject({ id: z.string(), title: z.string(), done: z.boolean() });
 const storedTask = z.looseObject({
@@ -14,18 +15,19 @@ const storedTask = z.looseObject({
 const taskList = z.array(storedTask);
 type Task = z.infer<typeof storedTask>;
 type Subtask = z.infer<typeof storedSubtask>;
-type TaskChanges = Partial<Pick<Task, "title" | "done">>;
+type SubtaskChanges = Partial<Pick<Subtask, "title" | "done">>;
+type TaskChanges = SubtaskChanges & AttributeChanges;
 
 /** A valid request conflicts with the current completion state of a checklist. */
 export class ChecklistConflict extends Error {}
 
 export interface TaskStore {
   list(): Task[];
-  create(title: string, dueDate?: string): Task;
+  create(title: string, dueDate?: string, attributes?: TaskAttributes): Task;
   update(id: string, changes: TaskChanges): Task | undefined;
   remove(id: string): boolean;
   createSubtask(parentId: string, title: string): Subtask | undefined;
-  updateSubtask(parentId: string, id: string, changes: TaskChanges): Subtask | undefined;
+  updateSubtask(parentId: string, id: string, changes: SubtaskChanges): Subtask | undefined;
   removeSubtask(parentId: string, id: string): boolean;
 }
 
@@ -60,8 +62,9 @@ export function createJsonTaskStore(filename: string): TaskStore {
   return {
     list,
 
-    create(title, dueDate) {
-      const task: Task = { id: randomUUID(), title, done: false };
+    /** Save one parent with its optional deadline and explicitly assigned attributes. */
+    create(title, dueDate, attributes) {
+      const task: Task = { id: randomUUID(), title, done: false, ...attributes };
       if (dueDate !== undefined) task.dueDate = calendarDate.parse(dueDate);
 
       save([...list(), task]);
@@ -80,7 +83,11 @@ export function createJsonTaskStore(filename: string): TaskStore {
           }
         }
 
-        return Object.assign(task, changes);
+        Object.assign(task, changes);
+        if (changes.priority === null) delete task.priority;
+        if (changes.workload === null) delete task.workload;
+
+        return task;
       });
     },
 

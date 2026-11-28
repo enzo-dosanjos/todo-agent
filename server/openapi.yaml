@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: 小明智能体任务 API
-  version: 1.1.0
+  version: 1.2.0
 servers:
   - url: http://127.0.0.1:3000
 paths:
@@ -31,6 +31,8 @@ paths:
               properties:
                 title: { $ref: "#/components/schemas/Title" }
                 dueDate: { $ref: "#/components/schemas/DueDate" }
+                priority: { $ref: "#/components/schemas/Priority" }
+                workload: { $ref: "#/components/schemas/Workload" }
       responses:
         "201":
           description: 新建的任务
@@ -46,7 +48,7 @@ paths:
         schema: { type: string }
     patch:
       operationId: updateTask
-      summary: 修改标题或完成状态
+      summary: 修改父任务的标题、完成状态、优先级或工作量
       requestBody:
         required: true
         content:
@@ -58,6 +60,12 @@ paths:
               properties:
                 title: { $ref: "#/components/schemas/Title" }
                 done: { type: boolean }
+                priority:
+                  description: Omit to preserve the current priority. Set to null to clear it.
+                  anyOf: [{ $ref: "#/components/schemas/Priority" }, { type: "null" }]
+                workload:
+                  description: Omit to preserve the current workload. Set to null to clear it.
+                  anyOf: [{ $ref: "#/components/schemas/Workload" }, { type: "null" }]
       responses:
         "200":
           description: 更新后的任务
@@ -155,6 +163,12 @@ components:
         id: { type: string, format: uuid }
         title: { $ref: "#/components/schemas/Title" }
         done: { type: boolean }
+    Priority:
+      type: string
+      enum: [low, medium, high]
+    Workload:
+      type: string
+      enum: [small, medium, large]
     DueDate:
       type: string
       format: date
@@ -172,6 +186,12 @@ components:
         title: { $ref: "#/components/schemas/Title" }
         done: { type: boolean }
         dueDate: { $ref: "#/components/schemas/DueDate" }
+        priority:
+          description: Assigned priorities are low, medium or high. Older records may return their original extension value.
+          examples: [high]
+        workload:
+          description: Assigned workloads are small, medium or large. Older records may return their original extension value.
+          examples: [small]
         subtasks:
           type: array
           items: { $ref: "#/components/schemas/Subtask" }
