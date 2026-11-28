@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: 小明智能体任务 API
-  version: 1.0.0
+  version: 1.1.0
 servers:
   - url: http://127.0.0.1:3000
 paths:
@@ -66,6 +66,7 @@ paths:
               schema: { $ref: "#/components/schemas/Task" }
         "400": { $ref: "#/components/responses/BadRequest" }
         "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/ChecklistConflict" }
     delete:
       operationId: deleteTask
       summary: 删除一条任务
@@ -73,8 +74,87 @@ paths:
         "204":
           description: 删除成功，响应体为空
         "404": { $ref: "#/components/responses/NotFound" }
+  /api/tasks/{parentId}/subtasks:
+    parameters:
+      - { $ref: "#/components/parameters/ParentId" }
+    get:
+      operationId: listSubtasks
+      summary: 按创建顺序列出父任务的步骤
+      responses:
+        "200":
+          description: 子任务清单
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Subtask" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    post:
+      operationId: createSubtask
+      summary: 向待办父任务添加步骤
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [title]
+              properties:
+                title: { $ref: "#/components/schemas/Title" }
+      responses:
+        "201": { $ref: "#/components/responses/Subtask" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/ChecklistConflict" }
+  /api/tasks/{parentId}/subtasks/{id}:
+    parameters:
+      - { $ref: "#/components/parameters/ParentId" }
+      - name: id
+        in: path
+        required: true
+        schema: { type: string }
+    patch:
+      operationId: updateSubtask
+      summary: 修改一个步骤的标题或状态
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              minProperties: 1
+              properties:
+                title: { $ref: "#/components/schemas/Title" }
+                done: { type: boolean }
+      responses:
+        "200": { $ref: "#/components/responses/Subtask" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/ChecklistConflict" }
+    delete:
+      operationId: deleteSubtask
+      summary: 从父任务中删除一个步骤
+      responses:
+        "204": { description: 删除成功 }
+        "404": { $ref: "#/components/responses/NotFound" }
 components:
+  parameters:
+    ParentId:
+      name: parentId
+      in: path
+      required: true
+      schema: { type: string }
   schemas:
+    Subtask:
+      type: object
+      additionalProperties: false
+      required: [id, title, done]
+      properties:
+        id: { type: string, format: uuid }
+        title: { $ref: "#/components/schemas/Title" }
+        done: { type: boolean }
     DueDate:
       type: string
       format: date
@@ -92,12 +172,25 @@ components:
         title: { $ref: "#/components/schemas/Title" }
         done: { type: boolean }
         dueDate: { $ref: "#/components/schemas/DueDate" }
+        subtasks:
+          type: array
+          items: { $ref: "#/components/schemas/Subtask" }
     Error:
       type: object
       required: [error]
       properties:
         error: { type: string }
   responses:
+    Subtask:
+      description: 保存的子任务
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Subtask" }
+    ChecklistConflict:
+      description: 请先完成待办步骤或重新打开父任务
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
     BadRequest:
       description: 请求字段无效
       content:

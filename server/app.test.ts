@@ -428,3 +428,164 @@ test("List replies count visible tasks and sort pending deadlines without changi
   });
   assert.deepEqual(await request("GET", "/api/tasks"), { status: 200, body: storedTasks });
 });
+
+test("Scoped chat decisions clarify duplicate steps and keep parent counts and completion explicit", async (t) => {
+  let decision: unknown;
+  const { request, filename } = await startTestApp(
+    t,
+    async () => JSON.stringify(decision),
+    new Date("2026-11-27T16:05:00Z"),
+  );
+  const history: ChatMessage[] = [];
+
+  /** Send a full conversation and assert the real agent reply to a scripted model decision. */
+  async function turn(content: string, nextDecision: unknown): Promise<string> {
+    decision = nextDecision;
+    history.push({ role: "user", content });
+    const result = await request("POST", "/api/chat", { messages: history });
+    assert.equal(result.status, 200);
+    history.push({ role: "assistant", content: result.body.reply });
+
+    return result.body.reply;
+  }
+
+  const legacy = { id: "legacy", title: "散步", done: false };
+  await writeFile(filename, JSON.stringify([legacy]));
+  const first = (await request("POST", "/api/tasks", { title: "准备面试", dueDate: "2026-11-28" }))
+    .body;
+  const other = (await request("POST", "/api/tasks", { title: "准备会议" })).body;
+  const firstSteps = `/api/tasks/${first.id}/subtasks`;
+  const otherSteps = `/api/tasks/${other.id}/subtasks`;
+  for (const parent of [first, other]) {
+    assert.match(
+      await turn(`给${parent.title}添加子任务：查资料`, {
+        action: "create",
+        parentId: parent.id,
+        title: "查资料",
+      }),
+      /已为/,
+    );
+  }
+
+  const [research] = (await request("GET", firstSteps)).body;
+  const draft = (await request("POST", firstSteps, { title: "写提纲" })).body;
+  const original = (await request("GET", "/api/tasks")).body;
+  const question = "你指的是准备面试还是准备会议？";
+  assert.equal(await turn("资料查好了", { action: "clarify", question }), question);
+  assert.deepEqual((await request("GET", "/api/tasks")).body, original);
+
+  assert.match(
+    await turn("面试的那个", { action: "complete", parentId: first.id, id: research.id }),
+    /已完成/,
+  );
+  assert.equal((await request("GET", otherSteps)).body[0].done, false);
+  assert.equal(
+    await turn("今天有哪些任务到期？", { action: "list", filter: "pending", dueDate: "today" }),
+    "待办（1 项）\n· 准备面试（1/2 项已完成） — 今天到期",
+  );
+  assert.equal(
+    await turn("面试还剩哪些步骤？", { action: "list", parentId: first.id, filter: "pending" }),
+    "「准备面试」的待办子任务（1 项）\n· 待办：写提纲",
+  );
+  assert.equal(
+    await turn("列出面试的所有步骤", { action: "list", parentId: first.id, filter: "all" }),
+    "「准备面试」的子任务（2 项）\n· 已完成：查资料\n· 待办：写提纲",
+  );
+
+  assert.match(
+    await turn("面试准备好了", { action: "complete", id: first.id }),
+    /请先完成.*写提纲/,
+  );
+  await turn("提纲写好了", { action: "complete", parentId: first.id, id: draft.id });
+  assert.equal((await request("GET", "/api/tasks")).body[1].done, false);
+  assert.equal(
+    await turn("完成面试准备", { action: "complete", id: first.id }),
+    "已完成「准备面试」。",
+  );
+  assert.match(
+    await turn("再加一步", { action: "create", parentId: first.id, title: "练习" }),
+    /重新打开/,
+  );
+  assert.match(
+    await turn("删掉提纲这一步", { action: "delete", parentId: first.id, id: draft.id }),
+    /已删除/,
+  );
+
+  const persisted = createJsonTaskStore(filename).list();
+  assert.deepEqual(persisted[0], legacy);
+  assert.deepEqual(persisted[1], { ...first, done: true, subtasks: [{ ...research, done: true }] });
+  assert.deepEqual(persisted[2], original[2]);
+});
+
+test("REST enforces checklist ownership, one level, parent-only deadlines, and completion conflicts", async (t) => {
+  const { request } = await startTestApp(t);
+  const parent = (await request("POST", "/api/tasks", { title: "准备面试" })).body;
+  const other = (await request("POST", "/api/tasks", { title: "准备会议" })).body;
+  const item = "/api/tasks/" + parent.id;
+  const steps = item + "/subtasks";
+  assert.deepEqual(await request("GET", steps), { status: 200, body: [] });
+  assert.equal(
+    (await request("POST", "/api/tasks/missing/subtasks", { title: "找资料" })).status,
+    404,
+  );
+  for (const invalid of [
+    { title: "" },
+    { title: "检查", dueDate: "2026-11-28" },
+    { title: "检查", subtasks: [] },
+  ]) {
+    assert.equal((await request("POST", steps, invalid)).status, 400);
+  }
+
+  const created = await request("POST", steps, { title: " 查资料 " });
+  assert.equal(created.status, 201);
+  const step = created.body;
+  assert.deepEqual(step, { id: step.id, title: "查资料", done: false });
+  const child = steps + "/" + step.id;
+  assert.equal((await request("POST", child + "/subtasks", { title: "下一层" })).status, 404);
+  assert.equal((await request("PATCH", child, { dueDate: "2026-11-28" })).status, 400);
+  assert.equal((await request("DELETE", `/api/tasks/${other.id}/subtasks/${step.id}`)).status, 404);
+  assert.equal((await request("PATCH", item, { title: "不应生效", done: true })).status, 409);
+  assert.deepEqual((await request("GET", "/api/tasks")).body[0], { ...parent, subtasks: [step] });
+
+  assert.equal((await request("PATCH", child, { title: "研究公司", done: true })).status, 200);
+  assert.equal((await request("GET", "/api/tasks")).body[0].done, false);
+  assert.equal((await request("PATCH", item, { done: true })).status, 200);
+  assert.equal((await request("PATCH", child, { done: false })).status, 409);
+  assert.equal((await request("POST", steps, { title: "新步骤" })).status, 409);
+  assert.equal((await request("PATCH", item, { done: false })).status, 200);
+  assert.equal((await request("PATCH", child, { done: false })).status, 200);
+
+  const sibling = (await request("POST", steps, { title: "写提纲" })).body;
+  assert.equal((await request("DELETE", child)).status, 204);
+  assert.deepEqual((await request("GET", steps)).body, [sibling]);
+  assert.equal((await request("DELETE", item)).status, 204);
+  assert.equal((await request("GET", steps)).status, 404);
+  assert.deepEqual((await request("GET", "/api/tasks")).body, [other]);
+});
+
+test("A stale or cross-parent child decision cannot modify a different checklist", async (t) => {
+  let decision: unknown;
+  let beforeDecision: (() => void) | undefined;
+  const { request, filename } = await startTestApp(t, async () => {
+    beforeDecision?.();
+    return JSON.stringify(decision);
+  });
+  const store = createJsonTaskStore(filename);
+  const parent = store.create("准备面试");
+  const other = store.create("准备会议");
+  const step = store.createSubtask(parent.id, "查资料")!;
+  const chat = { messages: [{ role: "user", content: "删除查资料这一步" }] };
+
+  decision = { action: "delete", parentId: other.id, id: step.id };
+  assert.match((await request("POST", "/api/chat", chat)).body.reply, /确认/);
+  decision = { action: "delete", parentId: parent.id, id: step.id };
+  beforeDecision = () => {
+    store.updateSubtask(parent.id, step.id, { title: "查地址" });
+  };
+  assert.match((await request("POST", "/api/chat", chat)).body.reply, /确认/);
+  beforeDecision = () => {
+    store.update(parent.id, { title: "准备笔试" });
+  };
+  assert.match((await request("POST", "/api/chat", chat)).body.reply, /确认/);
+  assert.deepEqual(store.list()[0].subtasks, [{ ...step, title: "查地址" }]);
+});

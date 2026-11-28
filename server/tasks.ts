@@ -1,17 +1,21 @@
+/** Expose tasks and their parent-scoped checklist items through the REST API. */
 import { Router } from "express";
 import { z } from "zod";
 import { calendarDate } from "./due-date.ts";
 import type { TaskStore } from "./task-store.ts";
 
 const title = z.string().trim().min(1).max(200);
+const createSubtaskSchema = z.strictObject({ title });
 const createTaskSchema = z.strictObject({ title, dueDate: calendarDate.optional() });
 const updateTaskSchema = z
   .strictObject({ title: title.optional(), done: z.boolean().optional() })
   .refine((changes) => Object.keys(changes).length > 0);
 
 const taskNotFound = { error: "找不到这条任务。" };
+const checklistNotFound = { error: "找不到对应的父任务或子任务。" };
 
-export function taskRouter(tasks: TaskStore) {
+/** Build task and checklist routes backed by the same store as the chat agent. */
+export function taskRouter(tasks: TaskStore): Router {
   const router = Router();
 
   router.get("/", (_req, res) => {
@@ -42,6 +46,42 @@ export function taskRouter(tasks: TaskStore) {
 
   router.delete("/:id", (req, res) => {
     if (!tasks.remove(req.params.id)) return res.status(404).json(taskNotFound);
+    res.sendStatus(204);
+  });
+
+  router.get("/:parentId/subtasks", (req, res) => {
+    const parent = tasks.list().find((task) => task.id === req.params.parentId);
+    if (!parent) return res.status(404).json(taskNotFound);
+
+    res.json(parent.subtasks ?? []);
+  });
+
+  router.post("/:parentId/subtasks", (req, res) => {
+    const input = createSubtaskSchema.safeParse(req.body);
+    if (!input.success)
+      return res.status(400).json({ error: "请只提供 1 至 200 个字符的子任务标题。" });
+
+    const step = tasks.createSubtask(req.params.parentId, input.data.title);
+    if (!step) return res.status(404).json(taskNotFound);
+
+    res.status(201).json(step);
+  });
+
+  router.patch("/:parentId/subtasks/:id", (req, res) => {
+    const input = updateTaskSchema.safeParse(req.body);
+    if (!input.success) return res.status(400).json({ error: "请提供有效的 title 或 done 字段。" });
+
+    const step = tasks.updateSubtask(req.params.parentId, req.params.id, input.data);
+    if (!step) return res.status(404).json(checklistNotFound);
+
+    res.json(step);
+  });
+
+  router.delete("/:parentId/subtasks/:id", (req, res) => {
+    if (!tasks.removeSubtask(req.params.parentId, req.params.id)) {
+      return res.status(404).json(checklistNotFound);
+    }
+
     res.sendStatus(204);
   });
 

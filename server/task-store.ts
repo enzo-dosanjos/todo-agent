@@ -1,26 +1,35 @@
+/** Persist top-level tasks and their one-level checklists in one local JSON file. */
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { z } from "zod";
 import { calendarDate } from "./due-date.ts";
 
+const storedSubtask = z.strictObject({ id: z.string(), title: z.string(), done: z.boolean() });
 const storedTask = z.looseObject({
-  id: z.string(),
-  title: z.string(),
-  done: z.boolean(),
+  ...storedSubtask.shape,
   dueDate: calendarDate.optional(),
+  subtasks: z.array(storedSubtask).optional(),
 });
 const taskList = z.array(storedTask);
 type Task = z.infer<typeof storedTask>;
+type Subtask = z.infer<typeof storedSubtask>;
 type TaskChanges = Partial<Pick<Task, "title" | "done">>;
+
+/** A valid request conflicts with the current completion state of a checklist. */
+export class ChecklistConflict extends Error {}
 
 export interface TaskStore {
   list(): Task[];
   create(title: string, dueDate?: string): Task;
   update(id: string, changes: TaskChanges): Task | undefined;
   remove(id: string): boolean;
+  createSubtask(parentId: string, title: string): Subtask | undefined;
+  updateSubtask(parentId: string, id: string, changes: TaskChanges): Subtask | undefined;
+  removeSubtask(parentId: string, id: string): boolean;
 }
 
+/** Open a store that synchronously reads and replaces the latest task list for each write. */
 export function createJsonTaskStore(filename: string): TaskStore {
   function list(): Task[] {
     if (!existsSync(filename)) return [];
@@ -35,6 +44,19 @@ export function createJsonTaskStore(filename: string): TaskStore {
     renameSync(temporary, filename);
   }
 
+  /** Save a change to the latest parent only when the requested target exists. */
+  function changeTask<T>(id: string, change: (parent: Task) => T | undefined): T | undefined {
+    const tasks = list();
+    const parent = tasks.find((task) => task.id === id);
+
+    if (!parent) return undefined;
+
+    const result = change(parent);
+    if (result !== undefined) save(tasks);
+
+    return result;
+  }
+
   return {
     list,
 
@@ -46,14 +68,20 @@ export function createJsonTaskStore(filename: string): TaskStore {
       return task;
     },
 
+    /** Apply parent changes together after checking that all steps allow completion. */
     update(id, changes) {
-      const tasks = list();
-      const task = tasks.find((item) => item.id === id);
-      if (!task) return undefined;
+      return changeTask(id, (task) => {
+        if (changes.done === true) {
+          const pending = task.subtasks?.filter((step) => !step.done);
+          if (pending?.length) {
+            throw new ChecklistConflict(
+              `请先完成「${task.title}」的子任务：${pending.map((step) => step.title).join("、")}。`,
+            );
+          }
+        }
 
-      Object.assign(task, changes);
-      save(tasks);
-      return task;
+        return Object.assign(task, changes);
+      });
     },
 
     remove(id) {
@@ -63,6 +91,47 @@ export function createJsonTaskStore(filename: string): TaskStore {
 
       save(remaining);
       return true;
+    },
+
+    /** Append a pending step to an open parent in creation order. */
+    createSubtask(parentId, title) {
+      return changeTask(parentId, (parent) => {
+        if (parent.done)
+          throw new ChecklistConflict(`请先重新打开「${parent.title}」，再添加子任务。`);
+
+        const step = { id: randomUUID(), title, done: false };
+        parent.subtasks ??= [];
+        parent.subtasks.push(step);
+
+        return step;
+      });
+    },
+
+    /** Update one child under its parent. Reopening requires an open parent. */
+    updateSubtask(parentId, id, changes) {
+      return changeTask(parentId, (parent) => {
+        const step = parent.subtasks?.find((item) => item.id === id);
+        if (!step) return undefined;
+        if (parent.done && changes.done === false) {
+          throw new ChecklistConflict(`请先重新打开「${parent.title}」，再重新打开子任务。`);
+        }
+
+        return Object.assign(step, changes);
+      });
+    },
+
+    /** Delete one child while preserving the order and status of its siblings. */
+    removeSubtask(parentId, id) {
+      const removed = changeTask(parentId, (parent) => {
+        const steps = parent.subtasks ?? [];
+        const index = steps.findIndex((item) => item.id === id);
+
+        if (index < 0) return undefined;
+
+        return steps.splice(index, 1)[0];
+      });
+
+      return removed !== undefined;
     },
   };
 }
