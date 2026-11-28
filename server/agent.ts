@@ -158,18 +158,18 @@ function formatList(
 
 const missingTarget = "找不到对应的任务了。请再确认一下是哪一条？";
 
-/** Resolve a model-selected ID in its original scope and check that its title still matches. */
-function currentTarget<T extends { id: string; title: string }>(
+/** Return both versions of a selected target when its ID and title still match in scope. */
+function matchTarget<T extends { id: string; title: string }>(
   id: string,
   snapshot: T[],
   current: T[],
-): T | undefined {
+): { original: T; latest: T } | undefined {
   const original = snapshot.find((item) => item.id === id);
   const latest = current.find((item) => item.id === id);
 
-  if (!original || latest?.title !== original.title) return undefined;
+  if (!original || !latest || latest.title !== original.title) return undefined;
 
-  return latest;
+  return { original, latest };
 }
 
 /** Display a parent's steps in creation order or apply one child mutation after rechecking its identity. */
@@ -178,9 +178,10 @@ function replyToChecklist(
   tasks: TaskStore,
   snapshot: TaskList,
 ): string {
-  const parent = currentTarget(decision.parentId, snapshot, tasks.list());
-  if (!parent) return missingTarget;
+  const parentMatch = matchTarget(decision.parentId, snapshot, tasks.list());
+  if (!parentMatch) return missingTarget;
 
+  const parent = parentMatch.latest;
   const steps = parent.subtasks ?? [];
   if (decision.action === "list") {
     const visible = steps.filter(
@@ -201,8 +202,8 @@ function replyToChecklist(
     return `已为「${parent.title}」添加子任务「${step.title}」。`;
   }
 
-  const originalSteps = snapshot.find((task) => task.id === parent.id)?.subtasks ?? [];
-  const step = currentTarget(decision.id, originalSteps, steps);
+  const originalSteps = parentMatch.original.subtasks ?? [];
+  const step = matchTarget(decision.id, originalSteps, steps)?.latest;
   if (!step) return missingTarget;
 
   if (decision.action === "delete") {
@@ -267,7 +268,7 @@ function replyToTask(
   }
 
   // A REST request may have renamed or removed the task while DeepSeek was responding.
-  const currentTask = currentTarget(decision.id, snapshot, tasks.list());
+  const currentTask = matchTarget(decision.id, snapshot, tasks.list())?.latest;
   if (!currentTask) return missingTarget;
 
   if (decision.action === "delete") {
