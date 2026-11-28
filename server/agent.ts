@@ -74,10 +74,36 @@ function parseDecision(content: string): z.infer<typeof decisionSchema> | undefi
   return decisionSchema.safeParse(value).data;
 }
 
-/** Format matching tasks in creation order within each visible status group. */
+/** Sort pending tasks earliest first. Equal deadlines retain their store order. */
+function compareDeadlines(left: TaskList[number], right: TaskList[number]): number {
+  if (left.dueDate === right.dueDate) return 0;
+  if (!left.dueDate) return 1;
+  if (!right.dueDate) return -1;
+
+  return left.dueDate < right.dueDate ? -1 : 1;
+}
+
+/** Label a pending deadline relative to the Hong Kong day captured for this turn. */
+function formatListRow(task: TaskList[number], today: string): string {
+  const row = `· ${task.title}`;
+
+  if (task.done || !task.dueDate) return row;
+  if (task.dueDate === today) return `${row} — 今天到期`;
+
+  const [year, month, day] = task.dueDate.split("-");
+  const yearLabel = year === today.slice(0, 4) ? "" : `${year}年`;
+  const date = `${yearLabel}${Number(month)}月${Number(day)}日`;
+
+  if (task.dueDate < today) return `${row} — 已逾期，${date}`;
+
+  return `${row} — ${date}到期`;
+}
+
+/** Count visible tasks per section and order pending rows by deadline for display. */
 function formatList(
   tasks: TaskList,
   filter: z.infer<typeof listFilter>,
+  today: string,
   dateLabel?: string,
 ): string {
   const groups: string[] = [];
@@ -87,11 +113,14 @@ function formatList(
 
     if (filter !== "all" && filter !== status) continue;
 
-    const titles = tasks.filter((task) => task.done === done).map((task) => `· ${task.title}`);
+    const visibleTasks = tasks.filter((task) => task.done === done);
 
-    if (titles.length > 0) {
-      groups.push([done ? "已完成：" : "待办：", ...titles].join("\n"));
-    }
+    if (visibleTasks.length === 0) continue;
+    if (!done) visibleTasks.sort(compareDeadlines);
+
+    const heading = `${done ? "已完成" : "待办"}（${visibleTasks.length} 项）`;
+    const rows = visibleTasks.map((task) => formatListRow(task, today));
+    groups.push([heading, ...rows].join("\n"));
   }
 
   if (groups.length > 0) return groups.join("\n\n");
@@ -121,12 +150,12 @@ export async function reply(
   if (decision.action === "clarify") return decision.question;
   if (decision.action === "list") {
     const latestTasks = tasks.list();
-    if (!decision.dueDate) return formatList(latestTasks, decision.filter);
+    if (!decision.dueDate) return formatList(latestTasks, decision.filter, today);
 
     const dueDate = resolveDueDate(decision.dueDate, today);
     const matchingTasks = latestTasks.filter((task) => task.dueDate === dueDate);
 
-    return formatList(matchingTasks, decision.filter, dueDate === today ? "今天" : dueDate);
+    return formatList(matchingTasks, decision.filter, today, dueDate === today ? "今天" : dueDate);
   }
 
   if (decision.action === "create") {

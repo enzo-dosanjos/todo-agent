@@ -157,7 +157,7 @@ test("README 六轮对话通过聊天接口更新同一份持久化清单", asyn
 
   assert.equal(
     await chat("我有哪些任务？", { action: "list", filter: "all" }),
-    "待办：\n· 买牛奶\n· 取快递",
+    "待办（2 项）\n· 买牛奶\n· 取快递",
   );
   assert.deepEqual(await listTasks(), bothPending);
 
@@ -176,7 +176,7 @@ test("README 六轮对话通过聊天接口更新同一份持久化清单", asyn
 
   assert.equal(
     await chat("再给我看看清单", { action: "list", filter: "all" }),
-    "已完成：\n· 买牛奶",
+    "已完成（1 项）\n· 买牛奶",
   );
   assert.deepEqual(await listTasks(), [completedMilk]);
   assert.deepEqual(createJsonTaskStore(filename).list(), [completedMilk]);
@@ -270,11 +270,11 @@ test("清单按状态筛选，重复完成一条任务时保留原有记录", as
   const parcel = (await request("POST", "/api/tasks", { title: "取快递" })).body;
   await request("PATCH", `/api/tasks/${milk.id}`, { done: true });
 
-  assert.equal(await ask("还有什么要做？"), "待办：\n· 取快递");
+  assert.equal(await ask("还有什么要做？"), "待办（1 项）\n· 取快递");
   decision = { action: "list", filter: "done" };
-  assert.equal(await ask("哪些做完了？"), "已完成：\n· 买牛奶");
+  assert.equal(await ask("哪些做完了？"), "已完成（1 项）\n· 买牛奶");
   decision = { action: "list", filter: "all" };
-  assert.equal(await ask("看看清单"), "待办：\n· 取快递\n\n已完成：\n· 买牛奶");
+  assert.equal(await ask("看看清单"), "待办（1 项）\n· 取快递\n\n已完成（1 项）\n· 买牛奶");
 
   decision = { action: "complete", id: milk.id };
   assert.equal(await ask("牛奶买好了"), "「买牛奶」已经完成了。");
@@ -326,19 +326,19 @@ test("Due dates use the Hong Kong turn date and intersect with the requested sta
 
   assert.equal(
     await chat("今天有哪些任务到期？", { action: "list", dueDate: "today", filter: "pending" }),
-    "待办：\n· 交报告",
+    "待办（1 项）\n· 交报告 — 今天到期",
   );
   assert.equal(
     await chat("今天到期的哪些已完成？", { action: "list", dueDate: "today", filter: "done" }),
-    "已完成：\n· 寄信",
+    "已完成（1 项）\n· 寄信",
   );
   assert.equal(
     await chat("昨天有哪些任务到期？", { action: "list", dueDate: "yesterday", filter: "all" }),
-    "待办：\n· 修电脑",
+    "待办（1 项）\n· 修电脑 — 已逾期，2026年12月31日",
   );
   assert.equal(
     await chat("明天有哪些任务到期？", { action: "list", dueDate: "tomorrow", filter: "all" }),
-    "待办：\n· 还书",
+    "待办（1 项）\n· 还书 — 1月2日到期",
   );
 
   await chat("报告交好了", { action: "complete", id: saved[1].id });
@@ -373,4 +373,58 @@ test("REST and chat reject invalid deadlines and preserve valid leap days", asyn
   assert.equal(leapDay.body.dueDate, "2028-02-29");
   const updated = await request("PATCH", "/api/tasks/" + leapDay.body.id, { done: true });
   assert.deepEqual(updated.body, { ...leapDay.body, done: true });
+});
+
+test("List replies count visible tasks and sort pending deadlines without changing stored records", async (t) => {
+  // At 00:05 in Hong Kong, a UTC-based formatter would label today's tasks as future.
+  const turnStartedAt = new Date("2026-11-27T16:05:00Z");
+  let decision: unknown = { action: "list", filter: "all" };
+  const { request, filename } = await startTestApp(
+    t,
+    async () => JSON.stringify(decision),
+    turnStartedAt,
+  );
+  const storedTasks = [
+    { id: "a", title: "买牛奶", done: false },
+    { id: "b", title: "订机票", done: false, dueDate: "2027-01-03" },
+    { id: "c", title: "寄信", done: true, dueDate: "2026-11-28" },
+    { id: "d", title: "还书", done: false, dueDate: "2026-11-28" },
+    { id: "e", title: "交报告", done: false, dueDate: "2026-11-27" },
+    { id: "f", title: "散步", done: false },
+    { id: "g", title: "洗衣服", done: true, dueDate: "2026-11-25" },
+    { id: "h", title: "交作业", done: false, dueDate: "2026-11-28" },
+  ];
+  await writeFile(filename, JSON.stringify(storedTasks));
+
+  const fullList = await request("POST", "/api/chat", {
+    messages: [{ role: "user", content: "我有哪些任务？" }],
+  });
+  assert.deepEqual(fullList, {
+    status: 200,
+    body: {
+      reply: [
+        "待办（6 项）",
+        "· 交报告 — 已逾期，11月27日",
+        "· 还书 — 今天到期",
+        "· 交作业 — 今天到期",
+        "· 订机票 — 2027年1月3日到期",
+        "· 买牛奶",
+        "· 散步",
+        "",
+        "已完成（2 项）",
+        "· 寄信",
+        "· 洗衣服",
+      ].join("\n"),
+    },
+  });
+
+  decision = { action: "list", filter: "pending", dueDate: "today" };
+  const dueToday = await request("POST", "/api/chat", {
+    messages: [{ role: "user", content: "今天有哪些任务到期？" }],
+  });
+  assert.deepEqual(dueToday, {
+    status: 200,
+    body: { reply: "待办（2 项）\n· 还书 — 今天到期\n· 交作业 — 今天到期" },
+  });
+  assert.deepEqual(await request("GET", "/api/tasks"), { status: 200, body: storedTasks });
 });

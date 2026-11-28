@@ -24,6 +24,14 @@ In chat, DeepSeek can return `yesterday`, `today`, `tomorrow`, or an explicit da
 
 For “今天有哪些任务到期？” (Which tasks are due today?), the decision is `{"action":"list","filter":"pending","dueDate":"today"}`. Yesterday’s unqualified due-date query includes both statuses. Explicit requests for all, completed, or pending tasks select the requested status. The agent compares the resolved date for equality and then applies the status filter.
 
+## List display
+
+The agent applies the requested date and status filters before building the reply. Each nonempty status section shows its own visible task count. If the query has no matches, the agent returns the existing empty-result message for that query.
+
+Pending tasks appear first, ordered by earliest deadline, with undated tasks last. Equal deadlines and undated tasks retain creation order. The formatter uses the Hong Kong date captured for this turn to mark overdue and due-today tasks. Other pending deadlines show the month and day, with the year included for deadlines outside the current year. Undated pending tasks and completed tasks display their titles alone. Completed tasks appear in creation order.
+
+This ordering belongs to the chat reply. The task store and REST list retain creation order, and the browser renders the formatted reply as ordinary multiline text.
+
 ## Decision contract
 
 The agent asks for one JSON object per turn. The `action` field selects one of the shapes below. Conversation history resolves references such as “家里那个” (the one at home). Saved task IDs identify the records that can change.
@@ -55,3 +63,4 @@ The agent asks for one JSON object per turn. The `action` field selects one of t
 | Exercise the chat endpoint with a stubbed model and a temporary store. | Valid decisions cause the specified operation. A malformed decision or missing target leaves the stored records intact. Repeating a completion reports the existing state. |
 | Ask what is due today with pending, completed, undated, and adjacent-day tasks present. | Only pending tasks with today’s Hong Kong date appear. Explicit status filters can show completed tasks. |
 | Fix the clock around midnight on January 1 in Hong Kong, then reopen the saved list. | Yesterday, today, and tomorrow span the correct year boundary. Dated and legacy undated records survive restart. |
+| Request the full list and then only pending tasks due today with a fixed clock and mixed records. | Section counts match the visible rows, pending deadlines sort earliest first, ties retain creation order, and a REST read returns the original records in their stored order. |
